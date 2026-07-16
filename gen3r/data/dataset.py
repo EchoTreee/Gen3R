@@ -1,4 +1,5 @@
 import random
+import hashlib
 import numpy as np
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -107,6 +108,10 @@ class BaseDataset(Dataset):
             "c2ws": c2ws,
             "text": prompts,
             "pixel_values": frames,
+            "sample_index": index,
+            "video_dir": str(video_dir),
+            "camera_path": str(camera_path),
+            "frame_names": list(f_names),
         }
         
         return sample
@@ -310,6 +315,18 @@ class BalancedDatasetWithResizeCrop(Dataset):
         sample = dataset[sample_idx]
         sample['dataset_name'] = self.dataset_names[dataset_idx]
         sample['dataset_idx'] = dataset_idx
+        sample['sample_idx'] = sample_idx
+        key_payload = "|".join([
+            str(self.dataset_names[dataset_idx]),
+            str(sample_idx),
+            str(sample.get('video_dir', '')),
+            str(sample.get('camera_path', '')),
+            ",".join(sample.get('frame_names', [])),
+            str(self.max_num_frames),
+            str(self.height),
+            str(self.width),
+        ])
+        sample['cache_key'] = hashlib.sha1(key_payload.encode('utf-8')).hexdigest()
         
         return sample
     

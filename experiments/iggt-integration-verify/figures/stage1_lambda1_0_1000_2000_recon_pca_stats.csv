@@ -1,0 +1,13 @@
+row,frame,color_std,gray_entropy,edge_energy,path
+IGGT目标(gt),0,57.475,7.275,3.679,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/gt/rank_0/batch_0/gt_feature_0.png
+IGGT目标(gt),10,56.461,7.228,4.058,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/gt/rank_0/batch_0/gt_feature_10.png
+IGGT目标(gt),20,56.698,7.172,3.888,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/gt/rank_0/batch_0/gt_feature_20.png
+ckpt-12000 recon,0,51.045,7.07,3.07,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_0.png
+ckpt-12000 recon,10,52.532,7.156,2.848,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_10.png
+ckpt-12000 recon,20,50.97,7.12,2.724,output/geo_adapter_iggt_21f_parthead_dl3dv_re10k_12000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_20.png
+lambda1+1000 recon,0,50.515,7.056,3.013,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_1000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_0.png
+lambda1+1000 recon,10,53.657,7.164,2.782,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_1000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_10.png
+lambda1+1000 recon,20,52.65,7.127,2.753,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_1000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_20.png
+lambda1+2000 recon,0,52.51,7.139,2.99,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_2000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_0.png
+lambda1+2000 recon,10,54.518,7.178,2.822,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_2000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_10.png
+lambda1+2000 recon,20,52.772,7.133,2.704,output/geo_adapter_iggt_21f_parthead_lambda1_from12000_2000_val_clean/validations/step_0/feature_pca/recon/rank_0/batch_0/recon_feature_20.png

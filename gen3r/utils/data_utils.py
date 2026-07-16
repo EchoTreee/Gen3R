@@ -12,67 +12,216 @@ from typing import List, Tuple
 from torchvision.transforms.functional import resize, InterpolationMode
 
 
-def load_cameras(camera_path: Path) -> List[Path]:
+def _resolve_line_path(line: str, data_root: Path, is_video: bool = False) -> Path:
+    """Resolve a single metadata file line to an absolute Path.
+
+    - Relative paths are resolved against data_root.
+    - For video directories: if frames are stored under an 'images/' subdirectory
+      (RealEstate10K pattern) and no frames exist directly, append 'images/'.
+    """
+    p = Path(line.strip())
+    if not p.is_absolute():
+        p = data_root / p
+    p = p.resolve()
+    if is_video and (p / 'images').is_dir():
+        # Check if frames exist directly or only in images/
+        has_direct = False
+        try:
+            has_direct = next(p.glob('frame*.png'), None) is not None or next(p.glob('*.jpg'), None) is not None
+        except StopIteration:
+            pass
+        if not has_direct:
+            p = p / 'images'
+    return p
+
+
+def _load_paths_resolved(metadata_path: Path, data_root: Path, is_video: bool = False) -> List[Path]:
+    """Load paths from a metadata file, resolving relative paths against data_root.
+
+    Does NOT modify the metadata file. Resolution happens in memory only.
+    """
+    with open(metadata_path, 'r', encoding='utf-8') as f:
+        lines = [line.strip() for line in f if line.strip()]
+    return [_resolve_line_path(line, data_root, is_video) for line in lines]
+
+
+def load_cameras(camera_path: Path, data_root: Path = None) -> List[Path]:
+    if data_root is not None:
+        return _load_paths_resolved(camera_path, data_root, is_video=False)
     with open(camera_path, "r", encoding="utf-8") as file:
         return [Path(line.strip()) for line in file.readlines() if len(line.strip()) > 0]
-    
 
-def load_prompts(prompt_path: Path) -> List[str]:
+
+def load_prompts(prompt_path: Path, data_root: Path = None) -> List[str]:
+    if data_root is not None:
+        paths = _load_paths_resolved(prompt_path, data_root, is_video=False)
+        return [str(p) for p in paths]
     with open(prompt_path, "r", encoding="utf-8") as file:
         return [line.strip() for line in file.readlines() if len(line.strip()) > 0]
 
 
-def load_extracted_videos(video_path: Path) -> List[Path]:
+def load_extracted_videos(video_path: Path, data_root: Path = None) -> List[Path]:
+    if data_root is not None:
+        return _load_paths_resolved(video_path, data_root, is_video=True)
     with open(video_path, "r", encoding="utf-8") as file:
         return [Path(line.strip()) for line in file.readlines() if len(line.strip()) > 0]
 
 
 def create_dataset_config(args):
     """
-    Helper function to create dataset configs.
+    Helper function to create dataset configs from the official multi-dataset root.
+
+    Scans subdirectories under args.train_data_dir for datasets that have
+    complete train metadata (videos, cameras, captions). Returns only
+    valid, verified datasets. Raises ValueError if none are found.
+
+    Preserves backward compatibility: RealEstate10K is recognized under
+    its actual directory name.
     """
-    
-    # This assumes your current data structure has dataset names in the paths
-    # Adjust the logic based on your actual data organization
-    
     dataset_configs = []
     filtered_names = []
     filtered_weights = []
-    
-    # List of your dataset names
+
+    # Known dataset names and default sampling weights
     dataset_info = {
+        'RealEstate10K': 1.0,
+        're10k': 1.0,
         'InsScene-15K': 1.0,
         'dl3dv': 1.0,
         'acid': 1.0,
         'mvimgnet': 0.25,
         'waymo': 0.5,
         'co3d': 1.0,
-        're10k': 1.0,
         'kitti360': 0.5,
         'vkitti': 0.5,
         'wildrgbd': 1.0,
         'tartanair': 1.0,
+        'test_pipeline': 0.0,  # zero weight: used for validation but skipped in training sampling
     }
 
-    dataset_names = dataset_info.keys()
-    dataset_weights = dataset_info.values()
-    
-    for dataset_name in dataset_names:
-        data_root = f"{args.train_data_dir}/{dataset_name}"
-        if not os.path.exists(data_root):
+    required_metadata = ['train_videos_dirs.txt', 'train_cameras_paths.txt', 'train_captions_paths.txt']
+
+    # Scan subdirectories under the root
+    root = Path(args.train_data_dir)
+    if not root.is_dir():
+        raise ValueError(f"Dataset root not found: {args.train_data_dir}")
+
+    print(f"Scanning {args.train_data_dir} for datasets with complete metadata...")
+
+    for subdir in sorted(root.iterdir()):
+        if not subdir.is_dir():
             continue
+        dataset_name = subdir.name
+
+        # Check all required metadata files exist
+        missing = [f for f in required_metadata if not (subdir / f).is_file()]
+        if missing:
+            print(f"  SKIP {dataset_name}: missing {missing}")
+            continue
+
+        # Count samples
+        try:
+            with open(subdir / 'train_videos_dirs.txt', 'r') as f:
+                train_count = sum(1 for line in f if line.strip())
+        except Exception:
+            train_count = 0
+
+        # Write experiment-local copies of metadata with resolved absolute paths.
+        # Does NOT modify the original dataset files under /workspace/projects/Gen3R/datasets.
+        train_videos_path = _write_resolved_metadata(str(subdir), 'train_videos_dirs.txt', subdir)
+        train_cameras_path = _write_resolved_metadata(str(subdir), 'train_cameras_paths.txt', subdir)
+        train_captions_path = _write_resolved_metadata(str(subdir), 'train_captions_paths.txt', subdir)
+        # Also resolve test metadata for validation
+        for test_file in ['test_videos_dirs.txt', 'test_cameras_paths.txt', 'test_captions_paths.txt']:
+            _write_resolved_metadata(str(subdir), test_file, subdir)
+
+        # Use absolute paths to experiment-local resolved metadata.
+        # dataset.py concatenates data_root + video_column, so set data_root=''
+        # and video_column to the full path.
+        weight = dataset_info.get(dataset_name, 1.0)
         config = {
-            'data_root': data_root,
-            'video_column': 'train_videos_dirs.txt',
-            'camera_column': 'train_cameras_paths.txt',
-            'caption_column': 'train_captions_paths.txt',
-            'dataset_name': dataset_name
+            'data_root': str(subdir),
+            'video_column': train_videos_path,
+            'camera_column': train_cameras_path,
+            'caption_column': train_captions_path,
+            'dataset_name': dataset_name,
         }
         dataset_configs.append(config)
         filtered_names.append(dataset_name)
-        filtered_weights.append(dataset_info[dataset_name])
+        filtered_weights.append(weight)
+        print(f"  ADD  {dataset_name}: {train_count} train samples, weight={weight}")
 
+    if not dataset_configs:
+        raise ValueError(
+            f"No valid datasets found under {args.train_data_dir}. "
+            f"Each dataset directory must contain: {required_metadata}"
+        )
+
+    print(f"Selected {len(dataset_configs)} dataset(s) for training: {filtered_names}")
     return dataset_configs, filtered_names, filtered_weights
+
+
+def create_dataset_config_from_roots(dataset_roots_str: str) -> tuple:
+    """Parse --dataset_roots 'NAME=PATH,NAME=PATH' into dataset configs.
+
+    Each PATH is a dataset directory containing train_videos_dirs.txt,
+    train_cameras_paths.txt, train_captions_paths.txt.
+    Resolves relative paths to experiment-local metadata copies.
+    """
+    dataset_configs = []
+    names = []
+    weights = []
+    required_metadata = ['train_videos_dirs.txt', 'train_cameras_paths.txt', 'train_captions_paths.txt']
+
+    for pair in dataset_roots_str.split(','):
+        pair = pair.strip()
+        if '=' not in pair:
+            print(f"  SKIP malformed pair: {pair}")
+            continue
+        name, root_str = pair.split('=', 1)
+        name = name.strip()
+        subdir = Path(root_str.strip())
+
+        if not subdir.is_dir():
+            print(f"  SKIP {name}: not a directory ({subdir})")
+            continue
+
+        missing = [f for f in required_metadata if not (subdir / f).is_file()]
+        if missing:
+            print(f"  SKIP {name}: missing {missing}")
+            continue
+
+        try:
+            with open(subdir / 'train_videos_dirs.txt', 'r') as f:
+                train_count = sum(1 for line in f if line.strip())
+        except Exception:
+            train_count = 0
+
+        # Write experiment-local resolved metadata
+        train_videos_path = _write_resolved_metadata(str(subdir), 'train_videos_dirs.txt', subdir)
+        train_cameras_path = _write_resolved_metadata(str(subdir), 'train_cameras_paths.txt', subdir)
+        train_captions_path = _write_resolved_metadata(str(subdir), 'train_captions_paths.txt', subdir)
+        for test_file in ['test_videos_dirs.txt', 'test_cameras_paths.txt', 'test_captions_paths.txt']:
+            _write_resolved_metadata(str(subdir), test_file, subdir)
+
+        config = {
+            'data_root': str(subdir),
+            'video_column': train_videos_path,
+            'camera_column': train_cameras_path,
+            'caption_column': train_captions_path,
+            'dataset_name': name,
+        }
+        dataset_configs.append(config)
+        names.append(name)
+        weights.append(1.0)
+        print(f"  ADD  {name}: {train_count} train samples")
+
+    if not dataset_configs:
+        raise ValueError(f"No valid datasets found in: {dataset_roots_str}")
+
+    print(f"Selected {len(dataset_configs)} dataset(s): {names}")
+    return dataset_configs, names, weights
+
 
 
 def _get_dataset_type_from_path(path: Path, dataset_names: List[str]) -> str:
@@ -90,6 +239,64 @@ def _get_dataset_type_from_path(path: Path, dataset_names: List[str]) -> str:
         if dataset_name.lower() in path_str:
             return dataset_name
     return 'unknown'
+
+
+def _write_resolved_metadata(data_root: str, metadata_name: str, ds_dir: Path) -> str:
+    """Write an experiment-local copy of a metadata file with resolved paths.
+
+    Returns the path to the local copy (relative to the experiment root).
+    Does NOT modify the original dataset file.
+    """
+    import os as _os
+    _exp_meta_dir = _os.path.join(
+        _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))),
+        'experiments', 'iggt-integration-verify', 'metadata', ds_dir.name,
+    )
+    _os.makedirs(_exp_meta_dir, exist_ok=True)
+
+    src_path = Path(data_root) / metadata_name
+    if not src_path.is_file():
+        return str(src_path)  # return original if missing
+
+    is_video = 'video' in metadata_name.lower()
+    lines = []
+    with open(src_path, 'r', encoding='utf-8') as f:
+        lines = [line.strip() for line in f if line.strip()]
+
+    # Sample-check for images/ subdirectory pattern (RealEstate10K)
+    need_images_subdir = False
+    if is_video and lines:
+        for line in lines[:5]:
+            p = Path(line)
+            if not p.is_absolute():
+                p = ds_dir / p
+            p = p.resolve()
+            if p.is_dir() and (p / 'images').is_dir():
+                has_direct = False
+                try:
+                    has_direct = (next(p.glob('frame*.png'), None) is not None or
+                                  next(p.glob('*.jpg'), None) is not None)
+                except Exception:
+                    pass
+                if not has_direct:
+                    need_images_subdir = True
+            break
+
+    resolved = []
+    for line in lines:
+        p = Path(line)
+        if not p.is_absolute():
+            p = ds_dir / p
+        p = p.resolve()
+        if is_video and need_images_subdir:
+            p = p / 'images'
+        resolved.append(str(p))
+
+    dst_path = _os.path.join(_exp_meta_dir, metadata_name)
+    with open(dst_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(resolved) + '\n')
+
+    return dst_path
 
 
 def clean_prompt(prompt: str) -> str:
@@ -304,9 +511,27 @@ def preprocess_cameras(
     
     c2ws, frame_paths, Ks = [], [], []
     for frame in transforms["frames"]:
-        w, h, fl_x, fl_y, cx, cy = frame["w"], frame["h"], frame["fl_x"], frame["fl_y"], frame["cx"], frame["cy"]
+        w = frame.get("w", transforms.get("w"))
+        h = frame.get("h", transforms.get("h"))
+        fl_x = frame.get("fl_x", transforms.get("fl_x"))
+        fl_y = frame.get("fl_y", transforms.get("fl_y", fl_x))
+        cx = frame.get("cx", transforms.get("cx", w / 2 if w is not None else None))
+        cy = frame.get("cy", transforms.get("cy", h / 2 if h is not None else None))
+        missing = [
+            key for key, value in {
+                "w": w,
+                "h": h,
+                "fl_x": fl_x,
+                "fl_y": fl_y,
+                "cx": cx,
+                "cy": cy,
+            }.items()
+            if value is None
+        ]
+        if missing:
+            raise KeyError(f"Camera file {camera_path} missing intrinsics fields: {missing}")
         K = get_K(w, h, fl_x, fl_y, cx, cy, width, height)
-        c2w = torch.tensor(frame["transform_matrix"])  # in OPENCV convention
+        c2w = torch.tensor(frame["transform_matrix"], dtype=torch.float32)  # in OPENCV convention
         Ks.append(K)
         c2ws.append(c2w)
         frame_paths.append(frame["file_path"])

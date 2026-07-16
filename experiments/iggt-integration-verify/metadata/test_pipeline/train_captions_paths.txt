@@ -1,0 +1,10 @@
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/16255241/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/26c4ddbf/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/30465a66/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/30796a1e/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/340ddf0/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/36ebcf4f/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/3f17d9ba/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/44cb6063/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/4886189d/cameras.json
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/53c5807c/cameras.json

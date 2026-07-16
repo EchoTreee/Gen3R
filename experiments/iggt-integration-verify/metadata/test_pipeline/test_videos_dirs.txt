@@ -1,0 +1,10 @@
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/3b43824f/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/7b70e668/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/22924503/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/47928e3c/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/b78aa4d/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/403cb33f/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/6e271f0e/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/e586b7e/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/591417b3/images
+/mnt/project/qiyuheng/Gen3R/datasets/InsScene-15K/InsScene-15K_converted/672630f4/images

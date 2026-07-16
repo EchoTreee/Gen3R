@@ -20,6 +20,14 @@ except ImportError:
     print("xFormers not available")
     XFORMERS_AVAILABLE = False
 
+# CRITICAL: xformers produces async CUDA errors on Blackwell GPUs (CUDA 13.2)
+# with large token counts. Even if caught in Python, the CUDA context remains
+# corrupted and causes segfaults in subsequent operations. Force-disable.
+_XFORMERS_ORIG_AVAILABLE = XFORMERS_AVAILABLE
+XFORMERS_AVAILABLE = False
+if _XFORMERS_ORIG_AVAILABLE:
+    print("xFormers detected but DISABLED — using PyTorch SDPA (Blackwell GPU workaround)")
+
 
 class RMSNorm(nn.Module):
     """RMSNorm — replaces apex.normalization.FusedRMSNorm."""
@@ -139,32 +147,35 @@ class Attention(nn.Module):
 
 class MemEffAttention(Attention):
     def forward(self, x, xpos):
-        if not XFORMERS_AVAILABLE:
-            return super().forward(x, xpos)
+        # Fallback to parent Attention.forward (standard PyTorch attention)
+        # when xformers is unavailable or produces CUDA errors on Blackwell GPUs.
+        if XFORMERS_AVAILABLE:
+            try:
+                B, N, C = x.shape
+                qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).transpose(1, 3)
+                q, k, v = [qkv[:, :, i] for i in range(3)]
 
-        B, N, C = x.shape
+                if self.rope is not None:
+                    dtype = q.dtype
+                    with torch.autocast(device_type="cuda", dtype=torch.float32):
+                        q = self.rope(q.float(), xpos).to(dtype)
+                        k = self.rope(k.float(), xpos).to(dtype)
 
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).transpose(1, 3)
-        q, k, v = [qkv[:, :, i] for i in range(3)]
+                q = q.transpose(1, 2).contiguous()
+                k = k.transpose(1, 2).contiguous()
+                v = v.transpose(1, 2).contiguous()
 
-        if self.rope is not None:
-            dtype = q.dtype
-            with torch.autocast(device_type="cuda", dtype=torch.float32):
-                q = self.rope(q.float(), xpos).to(dtype)
-                k = self.rope(k.float(), xpos).to(dtype)
+                if self.qk_norm:
+                    q, k = self.q_norm(q.contiguous()), self.k_norm(k.contiguous())
 
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
+                x = xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None).reshape(B, N, C)
+                x = self.proj(x)
+                x = self.proj_drop(x)
+                return x
+            except Exception:
+                pass  # fall through to parent implementation
 
-        if self.qk_norm:
-            q, k = self.q_norm(q.contiguous()), self.k_norm(k.contiguous())
-
-        x = xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None).reshape(B, N, C)
-
-        x = self.proj(x)
-        x = self.proj_drop(x)
-        return x
+        return super().forward(x, xpos)
 
 
 class CrossAttention(nn.Module):
@@ -235,18 +246,24 @@ class MemEffCrossAttention(CrossAttention):
                 q = self.rope(q.float(), qpos).to(dtype)
                 k = self.rope(k.float(), kpos).to(dtype)
 
+        # Try xformers first, fall back to PyTorch SDPA (parent class path)
         if XFORMERS_AVAILABLE:
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            x = memory_efficient_attention(q, k, v, scale=self.scale).reshape([B, Nq, C])
-        else:
-            # Use PyTorch SDPA (FlashAttention backend) — O(N) memory
-            x = torch.nn.functional.scaled_dot_product_attention(
-                q, k, v, attn_mask=None, dropout_p=self.attn_drop.p if self.training else 0.0,
-                scale=self.scale,
-            ).transpose(1, 2).reshape(B, Nq, C)
+            try:
+                q_x = q.transpose(1, 2).contiguous()
+                k_x = k.transpose(1, 2).contiguous()
+                v_x = v.transpose(1, 2).contiguous()
+                x = memory_efficient_attention(q_x, k_x, v_x, scale=self.scale).reshape([B, Nq, C])
+                x = self.proj(x)
+                x = self.proj_drop(x)
+                return x
+            except Exception:
+                pass  # fall through to SDPA
 
+        # Fallback: PyTorch SDPA (FlashAttention backend)
+        x = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=None, dropout_p=self.attn_drop.p if self.training else 0.0,
+            scale=self.scale,
+        ).transpose(1, 2).reshape(B, Nq, C)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x

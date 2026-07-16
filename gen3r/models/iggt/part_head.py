@@ -151,7 +151,7 @@ class PartHead(DPTHead):
             out3 = out3.permute(0, 2, 1)
             out3 = out3.view_as(out)
 
-        out = self.scratch.refinenet2(out, layer_2_rn, size=layer_1_rn.shape[2:])
+        out = self.scratch.refinenet2(out3, layer_2_rn, size=layer_1_rn.shape[2:])
         del layer_2_rn, layer_2
 
         if point_feat is not None:
@@ -167,6 +167,37 @@ class PartHead(DPTHead):
         out = self.scratch.output_conv1(out)
         return out
 
+    @staticmethod
+    def _slice_frame_features(
+        features: List[torch.Tensor],
+        batch_size: int,
+        full_num_frames: int,
+        frames_start_idx: int,
+        frames_end_idx: int,
+        name: str,
+    ) -> List[torch.Tensor]:
+        chunk_num_frames = frames_end_idx - frames_start_idx
+        sliced = []
+        for feat in features:
+            full_rows = batch_size * full_num_frames
+            chunk_rows = batch_size * chunk_num_frames
+            if feat.shape[0] == chunk_rows:
+                sliced.append(feat)
+                continue
+            if feat.shape[0] != full_rows:
+                raise ValueError(
+                    f"{name} has incompatible leading dimension {feat.shape[0]} "
+                    f"for batch={batch_size}, frames={full_num_frames}, "
+                    f"chunk={frames_start_idx}:{frames_end_idx}"
+                )
+            sliced.append(
+                feat.view(batch_size, full_num_frames, *feat.shape[1:])
+                [:, frames_start_idx:frames_end_idx]
+                .reshape(-1, *feat.shape[1:])
+                .contiguous()
+            )
+        return sliced
+
     def _forward_impl(
         self,
         input: List[torch.Tensor],
@@ -177,7 +208,23 @@ class PartHead(DPTHead):
         point_feat: List[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, S, _, H, W = images.shape
+        S_out = S
         patch_h, patch_w = H // self.patch_size, W // self.patch_size
+
+        # Slice input feature maps to match frame chunk (memory optimization).
+        # input tensors have shape [B*S_full, C, H_f, W_f]. Without slicing,
+        # scratch_forward + window_self_atten process ALL frames at once and OOMs
+        # at 25+ frames. Chunking reduces peak VRAM roughly by S/S_chunk.
+        if frames_start_idx is not None and frames_end_idx is not None:
+            if frames_start_idx < 0 or frames_end_idx > S or frames_start_idx >= frames_end_idx:
+                raise ValueError(f"Invalid frame chunk {frames_start_idx}:{frames_end_idx} for {S} frames")
+            S_out = frames_end_idx - frames_start_idx
+            input = self._slice_frame_features(input, B, S, frames_start_idx, frames_end_idx, "PartHead input")
+            if point_feat is not None:
+                point_feat = self._slice_frame_features(
+                    point_feat, B, S, frames_start_idx, frames_end_idx, "PartHead point_feat"
+                )
+
         out = input
 
         out = self.scratch_forward(out, point_feat)
@@ -193,5 +240,5 @@ class PartHead(DPTHead):
         )
 
         out = self.scratch.output_conv2(out)
-        preds = out.view(B, S, *out.shape[1:])
+        preds = out.view(B, S_out, *out.shape[1:])
         return preds, preds  # (preds, conf) — PartHead doesn't use conf but DPTHead's chunking expects a tuple

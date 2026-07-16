@@ -1,0 +1,18 @@
+{
+  "changed_files": [
+    "gen3r/models/iggt/block.py",
+    "gen3r/models/iggt/part_head.py",
+    "gen3r/utils/common_utils.py",
+    "gen3r/utils/data_utils.py",
+    "train_dit_iggt.py",
+    "train_geo_adapter_iggt.py"
+  ],
+  "created_at": "2026-06-03T08:46:27+00:00",
+  "decision": "NEEDS_MORE_RUNS",
+  "executor": "deepseek-claude-code",
+  "name": "iggt-integration-verify",
+  "planner": "codex",
+  "reviewer": "codex",
+  "status": "ready_for_review",
+  "updated_at": "2026-06-17T03:46:42+00:00"
+}

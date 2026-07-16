@@ -80,7 +80,7 @@ from gen3r.utils.common_utils import (
 from gen3r.utils.data_utils import (
     load_prompts, select_prompts, load_cameras, load_extracted_videos,
     preprocess_cameras, preprocess_extracted_video_with_resize_crop,
-    compute_rays, create_dataset_config,
+    compute_rays, create_dataset_config, create_dataset_config_from_roots,
 )
 from gen3r.utils.discrete_sampler import DiscreteSampling
 from gen3r.utils.loss_utils import compute_camera_loss, compute_depth_loss, compute_point_loss
@@ -184,9 +184,9 @@ def decode_iggt_tokens(iggt, aggregated_token_list, fake_frames, colorize_depth=
     extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, fake_frames.shape[-2:])
     depth_maps, _ = iggt.depth_head(aggregated_token_list, fake_frames, 5)
     point_maps, _, point_feat = iggt.point_head(aggregated_token_list, fake_frames, 5)
-    # PartHead
+    # PartHead returns (preds, conf); use preds as the feature tensor.
     output, _ = iggt.part_adaptor(aggregated_token_list, images=fake_frames, patch_start_idx=5)
-    part_feat = iggt.part_head(list(output.values()), point_feature=point_feat, images=fake_frames, patch_start_idx=5)
+    part_feat, _ = iggt.part_head(list(output.values()), point_feature=point_feat, images=fake_frames, patch_start_idx=5)
 
     if require_unproject:
         point_map_by_unprojection = torch.from_numpy(unproject_depth_map_to_point_map(
@@ -207,21 +207,97 @@ def get_noise_pred(transformer3d, noisy_latent, plucker_embeds, t, prompt_embeds
     )
 
 
-def prepare_validation_data(args, dataset_names, dataset_weights, num_selections):
-    all_validation_prompts = load_prompts(os.path.join(args.train_data_dir, 'test_captions_paths.txt'))
-    if Path(all_validation_prompts[0]).is_file():
-        validation_prompts, selected_indices = select_prompts(all_validation_prompts, dataset_names, dataset_weights, num_selections)
-    all_validation_cameras = load_cameras(os.path.join(args.train_data_dir, 'test_cameras_paths.txt'))
-    validation_cameras = [all_validation_cameras[i] for i in selected_indices]
-    all_validation_videos = load_extracted_videos(os.path.join(args.train_data_dir, 'test_videos_dirs.txt'))
-    validation_videos = [all_validation_videos[i] for i in selected_indices]
+def prepare_validation_data(args, dataset_names, dataset_weights, num_selections, dataset_configs=None):
+    """Aggregate validation samples from dataset subdirectories under the official root.
+
+    Collects test metadata (videos, cameras, captions) from each valid dataset
+    subdirectory that has test_* metadata files, then selects num_selections
+    samples weighted by dataset_weights.
+
+    Falls back gracefully: if dataset subdirectories have no test metadata,
+    tries the root-level test_*.txt files for backward compatibility.
+    """
+    all_videos = []
+    all_cameras = []
+    all_prompts = []
+    sample_dataset_indices = []
+
+    root = Path(args.train_data_dir) if args.train_data_dir is not None else None
+    found_any = False
+
+    for ds_idx, ds_name in enumerate(dataset_names):
+        if dataset_configs is not None:
+            ds_root = Path(dataset_configs[ds_idx]['data_root'])
+        else:
+            ds_root = root / ds_name
+        test_videos_path = ds_root / 'test_videos_dirs.txt'
+        test_cameras_path = ds_root / 'test_cameras_paths.txt'
+        test_captions_path = ds_root / 'test_captions_paths.txt'
+
+        if not (test_videos_path.is_file() and test_cameras_path.is_file() and test_captions_path.is_file()):
+            logger.info(f"Validation: skipping {ds_name} — missing test metadata files")
+            continue
+
+        ds_videos = load_extracted_videos(test_videos_path, data_root=ds_root)
+        ds_cameras = load_cameras(test_cameras_path, data_root=ds_root)
+        ds_prompts = load_prompts(test_captions_path, data_root=ds_root)
+
+        min_len = min(len(ds_videos), len(ds_cameras), len(ds_prompts))
+        if min_len == 0:
+            logger.info(f"Validation: skipping {ds_name} — empty test metadata")
+            continue
+
+        all_videos.extend(ds_videos[:min_len])
+        all_cameras.extend(ds_cameras[:min_len])
+        all_prompts.extend(ds_prompts[:min_len])
+        sample_dataset_indices.extend([ds_idx] * min_len)
+        found_any = True
+        logger.info(f"Validation: {ds_name} -> {min_len} test samples")
+
+    if not found_any and root is not None:
+        # Backward compatibility: try root-level test_*.txt files
+        root_test_captions = root / 'test_captions_paths.txt'
+        root_test_cameras = root / 'test_cameras_paths.txt'
+        root_test_videos = root / 'test_videos_dirs.txt'
+
+        if root_test_captions.is_file() and root_test_cameras.is_file() and root_test_videos.is_file():
+            logger.info("Validation: using root-level test metadata (legacy path)")
+            all_prompts = load_prompts(root_test_captions)
+            all_cameras = load_cameras(root_test_cameras)
+            all_videos = load_extracted_videos(root_test_videos)
+            found_any = True
+
+    if not found_any:
+        data_source = args.dataset_roots if getattr(args, 'dataset_roots', None) else args.train_data_dir
+        raise FileNotFoundError(
+            f"No validation data found under {data_source}. "
+            f"Expected test_videos_dirs.txt, test_cameras_paths.txt, test_captions_paths.txt "
+            f"in dataset subdirectories or at the root level."
+        )
+
+    # Select samples weighted by dataset distribution
+    if len(all_videos) <= num_selections:
+        selected_indices = list(range(len(all_videos)))
+    else:
+        weights = [dataset_weights[idx] if idx < len(dataset_weights) else 1.0
+                   for idx in sample_dataset_indices]
+        total_weight = sum(weights)
+        probs = [w / total_weight for w in weights]
+        rng = np.random.RandomState(args.seed if args.seed is not None else 42)
+        selected_indices = rng.choice(len(all_videos), size=num_selections, replace=False, p=probs).tolist()
+
+    validation_prompts = [all_prompts[i] for i in selected_indices]
+    validation_cameras = [all_cameras[i] for i in selected_indices]
+    validation_videos = [all_videos[i] for i in selected_indices]
+
+    logger.info(f"Validation: selected {len(selected_indices)} samples from {len(all_videos)} total")
     return validation_prompts, validation_cameras, validation_videos, selected_indices
 
 
 def log_validation_iggt(
     args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
     transformer3d_or_path, clip_image_encoder, accelerator, weight_dtype, global_step,
-    num_validations=None, dataset_names=None, dataset_weights=None,
+    num_validations=None, dataset_names=None, dataset_weights=None, dataset_configs=None,
     part_feat_soft_threshold=0.85, part_feat_hard_threshold=0.70,
 ):
     """Run validation including mandatory part_feat decode check."""
@@ -250,7 +326,8 @@ def log_validation_iggt(
 
         validation_prompts, validation_cameras, validation_videos, selected_indices = prepare_validation_data(
             args, dataset_names, dataset_weights,
-            num_selections=max(accelerator.num_processes // 2, 1) if num_validations is None else num_validations)
+            num_selections=max(accelerator.num_processes // 2, 1) if num_validations is None else num_validations,
+            dataset_configs=dataset_configs)
         if num_validations is None:
             num_validations = len(validation_prompts)
 
@@ -319,7 +396,7 @@ def log_validation_iggt(
                         'cameras': sample.cameras,
                     }
                     if sample.part_feat is not None:
-                        artifacts['part_feat'] = sample.part_feat
+                        artifacts['part_feat'] = sample.part_feat[0] if isinstance(sample.part_feat, tuple) else sample.part_feat
 
                     videos = []
                     for key, value in artifacts.items():
@@ -331,11 +408,12 @@ def log_validation_iggt(
                             depth = rearrange(depth, "b f h w c -> b c f h w").cpu()
                             videos.append(depth)
                         elif key == "pcds":
-                            filename = f"pcds_gen_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
-                            filename = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
-                                                    f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
-                            os.makedirs(os.path.dirname(filename), exist_ok=True)
-                            downsample_and_save_pointcloud(filename, value[0], artifacts['rgbs'][0])
+                            if not args.skip_point_cloud_val:
+                                filename = f"pcds_gen_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
+                                filename = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
+                                                        f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
+                                os.makedirs(os.path.dirname(filename), exist_ok=True)
+                                downsample_and_save_pointcloud(filename, value[0], artifacts['rgbs'][0])
                         elif key == "part_feat" and value is not None:
                             # PCA visualization of part_feat
                             try:
@@ -384,27 +462,28 @@ def log_validation_iggt(
                         if cos_sim_val < part_feat_hard_threshold:
                             logger.error(f"part_feat cos_sim {cos_sim_val:.4f} < hard threshold {part_feat_hard_threshold} — OVERFIT FAILED")
 
-                        if accelerator.is_main_process and is_wandb_available():
-                            wandb.log({"val/part_feat_cos_sim": cos_sim_val}, step=global_step)
+                        accelerator.log({"val/part_feat_cos_sim": cos_sim_val}, step=global_step)
 
                         reconstructed_rgbs = wan_vae.decode(wan_latents).sample
                         reconstructed_rgbs = rearrange((reconstructed_rgbs / 2 + 0.5).clamp(0, 1), 'b c f h w -> b f h w c')
 
-                        filename = f"pcds_recon_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
-                        filename_pcd = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
-                                                    f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
-                        os.makedirs(os.path.dirname(filename_pcd), exist_ok=True)
-                        downsample_and_save_pointcloud(filename_pcd, recon_pcd, reconstructed_rgbs, filter_outliers=False)
+                        if not args.skip_point_cloud_val:
+                            filename = f"pcds_recon_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
+                            filename_pcd = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
+                                                        f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
+                            os.makedirs(os.path.dirname(filename_pcd), exist_ok=True)
+                            downsample_and_save_pointcloud(filename_pcd, recon_pcd, reconstructed_rgbs, filter_outliers=False)
 
                         # Pseudo gt from IGGT
                         _, depth_maps, _, point_map_by_unprojection, _ = decode_iggt_tokens(
                             iggt, gt_aggregated_token_list, gt_frames)
-                        filename = f"pcds_iggt_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
-                        filename_pcd = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
-                                                    f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
-                        os.makedirs(os.path.dirname(filename_pcd), exist_ok=True)
-                        downsample_and_save_pointcloud(filename_pcd, point_map_by_unprojection,
-                                                       rearrange(frames, 'f c h w-> (f h w) c'), filter_outliers=False)
+                        if not args.skip_point_cloud_val:
+                            filename = f"pcds_iggt_id_{selected_indices[i]}_{string_to_filename(validation_prompts[i])[:50]}.ply"
+                            filename_pcd = os.path.join(args.output_dir, "validations", f"sample-{global_step}",
+                                                        f'rank_{accelerator.process_index}_{camera_str}_{control_str}', filename)
+                            os.makedirs(os.path.dirname(filename_pcd), exist_ok=True)
+                            downsample_and_save_pointcloud(filename_pcd, point_map_by_unprojection,
+                                                           rearrange(frames, 'f c h w-> (f h w) c'), filter_outliers=False)
 
                         iggt_video = torch.cat([frames[None].permute(0, 2, 1, 3, 4), depth_maps.permute(0, 4, 1, 2, 3).cpu()], dim=-1)
                         reconstructed_video = torch.cat([reconstructed_rgbs.permute(0, 4, 1, 2, 3).cpu(), recon_depth.permute(0, 4, 1, 2, 3).cpu()], dim=-1)
@@ -421,7 +500,7 @@ def log_validation_iggt(
                         value = wandb.Video(filename_video, caption=f"id: {selected_indices[i]}, {camera_str}, {control_str}")
                         all_artifacts.append(value)
 
-        if accelerator.is_main_process and is_wandb_available() and len(all_artifacts) > 0:
+        if accelerator.is_main_process and is_wandb_available() and getattr(wandb, 'run', None) is not None and len(all_artifacts) > 0:
             wandb.log({"media/validations": all_artifacts}, step=global_step)
 
         del pipeline
@@ -442,6 +521,8 @@ def parse_args():
     parser.add_argument("--revision", type=str, default=None)
     parser.add_argument("--variant", type=str, default=None)
     parser.add_argument("--train_data_dir", type=str, default=None)
+    parser.add_argument("--dataset_roots", type=str, default=None,
+                        help="Comma-separated NAME=PATH pairs for explicit Stage 2 datasets.")
     parser.add_argument("--max_train_samples", type=int, default=None)
     parser.add_argument("--output_dir", type=str, default="sd-model-finetuned")
     parser.add_argument("--seed", type=int, default=None)
@@ -493,6 +574,16 @@ def parse_args():
     parser.add_argument("--logit_std", type=float, default=1.0)
     parser.add_argument("--mode_scale", type=float, default=1.29)
     parser.add_argument("--sanity_check", action="store_true")
+    parser.add_argument("--skip_point_cloud_val", action="store_true", default=False,
+                        help="Skip Open3D PLY point-cloud writes during validation.")
+    parser.add_argument("--skip_epoch_end_validation", action="store_true", default=False,
+                        help="Skip duplicate end-of-epoch validation when checkpoint validation already ran.")
+    parser.add_argument("--skip_final_pipeline_save", action="store_true", default=False,
+                        help="Skip final full pipeline save; checkpoints are still saved.")
+    parser.add_argument("--validate_only", action="store_true", default=False,
+                        help="Run IGGT validation/inference once and exit without optimizer updates.")
+    parser.add_argument("--validate_only_num_samples", type=int, default=2,
+                        help="Number of validation samples to run when --validate_only is set.")
     # IGGT-specific args
     parser.add_argument("--lambda_part_dit", type=float, default=0.0,
                         help="Weight for part_feat consistency loss in DiT training (0 = off).")
@@ -728,7 +819,10 @@ def main():
                                   betas=(args.adam_beta1, args.adam_beta2),
                                   weight_decay=args.adam_weight_decay, eps=args.adam_epsilon)
 
-    dataset_configs, dataset_names, dataset_weights = create_dataset_config(args)
+    if args.dataset_roots:
+        dataset_configs, dataset_names, dataset_weights = create_dataset_config_from_roots(args.dataset_roots)
+    else:
+        dataset_configs, dataset_names, dataset_weights = create_dataset_config(args)
     train_dataset = BalancedDatasetWithResizeCrop(
         dataset_configs=dataset_configs, max_num_frames=args.video_sample_n_frames,
         height=args.video_sample_size, width=args.video_sample_size,
@@ -797,6 +891,23 @@ def main():
             accelerator.load_state(os.path.join(args.output_dir, "checkpoints", path))
             global_step = int(path.split("-")[1])
             first_epoch = global_step // num_update_steps_per_epoch
+
+    if args.validate_only:
+        if args.use_ema:
+            ema_transformer3d.store(transformer3d.parameters())
+            ema_transformer3d.copy_to(transformer3d.parameters())
+        log_validation_iggt(
+            args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
+            transformer3d, clip_image_encoder, accelerator, weight_dtype, global_step,
+            num_validations=args.validate_only_num_samples,
+            dataset_names=dataset_names, dataset_weights=dataset_weights,
+            dataset_configs=dataset_configs,
+            part_feat_soft_threshold=args.part_feat_soft_threshold,
+            part_feat_hard_threshold=args.part_feat_hard_threshold)
+        if args.use_ema:
+            ema_transformer3d.restore(transformer3d.parameters())
+        accelerator.end_training()
+        return
 
     progress_bar = tqdm(range(global_step, args.max_train_steps), disable=not accelerator.is_local_main_process)
     progress_bar.set_description("Steps")
@@ -901,6 +1012,7 @@ def main():
                         args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
                         transformer3d, clip_image_encoder, accelerator, weight_dtype, global_step,
                         num_validations=2, dataset_names=dataset_names, dataset_weights=dataset_weights,
+                        dataset_configs=dataset_configs,
                         part_feat_soft_threshold=args.part_feat_soft_threshold,
                         part_feat_hard_threshold=args.part_feat_hard_threshold)
                     if args.use_ema:
@@ -1024,6 +1136,7 @@ def main():
                         args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
                         transformer3d, clip_image_encoder, accelerator, weight_dtype, global_step,
                         dataset_names=dataset_names, dataset_weights=dataset_weights,
+                        dataset_configs=dataset_configs,
                         part_feat_soft_threshold=args.part_feat_soft_threshold,
                         part_feat_hard_threshold=args.part_feat_hard_threshold)
                     if args.use_ema:
@@ -1043,17 +1156,19 @@ def main():
         except Exception as e:
             logger.error(f"Error saving state: {e}")
 
-        if args.use_ema:
-            ema_transformer3d.store(transformer3d.parameters())
-            ema_transformer3d.copy_to(transformer3d.parameters())
-        log_validation_iggt(
-            args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
-            transformer3d, clip_image_encoder, accelerator, weight_dtype, global_step,
-            dataset_names=dataset_names, dataset_weights=dataset_weights,
-            part_feat_soft_threshold=args.part_feat_soft_threshold,
-            part_feat_hard_threshold=args.part_feat_hard_threshold)
-        if args.use_ema:
-            ema_transformer3d.restore(transformer3d.parameters())
+        if not args.skip_epoch_end_validation:
+            if args.use_ema:
+                ema_transformer3d.store(transformer3d.parameters())
+                ema_transformer3d.copy_to(transformer3d.parameters())
+            log_validation_iggt(
+                args, config, iggt, geo_adapter, wan_vae, text_encoder, tokenizer,
+                transformer3d, clip_image_encoder, accelerator, weight_dtype, global_step,
+                dataset_names=dataset_names, dataset_weights=dataset_weights,
+                dataset_configs=dataset_configs,
+                part_feat_soft_threshold=args.part_feat_soft_threshold,
+                part_feat_hard_threshold=args.part_feat_hard_threshold)
+            if args.use_ema:
+                ema_transformer3d.restore(transformer3d.parameters())
 
     # Save final pipeline
     accelerator.wait_for_everyone()
@@ -1065,19 +1180,20 @@ def main():
         except Exception as e:
             logger.error(f"Error saving state: {e}")
 
-        transformer3d_final = WanTransformer3DModel.from_pretrained(os.path.join(save_path, "transformer"))
-        pipeline = Gen3RPipeline(
-            iggt=accelerator.unwrap_model(iggt).to(weight_dtype),
-            geo_adapter=accelerator.unwrap_model(geo_adapter).to(weight_dtype),
-            wan_vae=accelerator.unwrap_model(wan_vae).to(weight_dtype),
-            text_encoder=accelerator.unwrap_model(text_encoder),
-            tokenizer=tokenizer,
-            transformer=transformer3d_final,
-            scheduler=noise_scheduler,
-            clip_image_encoder=clip_image_encoder,
-        )
-        pipeline.save_pretrained(os.path.join(args.output_dir, "pipelines", 'pipeline-last'))
-        logger.info(f"Saved pipeline to {os.path.join(args.output_dir, 'pipelines', 'pipeline-last')}")
+        if not args.skip_final_pipeline_save:
+            transformer3d_final = WanTransformer3DModel.from_pretrained(os.path.join(save_path, "transformer"))
+            pipeline = Gen3RPipeline(
+                iggt=accelerator.unwrap_model(iggt).to(weight_dtype),
+                geo_adapter=accelerator.unwrap_model(geo_adapter).to(weight_dtype),
+                wan_vae=accelerator.unwrap_model(wan_vae).to(weight_dtype),
+                text_encoder=accelerator.unwrap_model(text_encoder),
+                tokenizer=tokenizer,
+                transformer=transformer3d_final,
+                scheduler=noise_scheduler,
+                clip_image_encoder=clip_image_encoder,
+            )
+            pipeline.save_pretrained(os.path.join(args.output_dir, "pipelines", 'pipeline-last'))
+            logger.info(f"Saved pipeline to {os.path.join(args.output_dir, 'pipelines', 'pipeline-last')}")
 
     accelerator.end_training()
 
