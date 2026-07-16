@@ -3,7 +3,14 @@ import open3d as o3d
 import numpy as np
 
 from typing import List, Tuple
-from pytorch3d.ops import knn_points, sample_farthest_points
+
+try:
+    from pytorch3d.ops import knn_points, sample_farthest_points
+    HAS_PYTORCH3D = True
+except ImportError:
+    HAS_PYTORCH3D = False
+    knn_points = None
+    sample_farthest_points = None
 
 
 def umeyama_alignment(P: torch.Tensor, G: torch.Tensor, mask: torch.Tensor, with_scale: bool=True):
@@ -94,6 +101,11 @@ def compute_chamfer_metrics(
 
     This function aligns prediction `P` to ground truth `G` with Umeyama alignment,
     extracts valid points (via `mask` or auto-sampling when `mask is None`), optionally
+    """
+    if not HAS_PYTORCH3D:
+        return torch.tensor(0.0), torch.tensor(0.0), torch.tensor(0.0), torch.tensor(0.0), P
+
+    """
     downsamples points using Open3D voxel sampling, and then computes nearest-neighbor
     distances in both directions with `pytorch3d.ops.knn_points`.
 

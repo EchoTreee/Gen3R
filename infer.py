@@ -17,6 +17,7 @@ from torchvision.transforms.functional import resize
 from gen3r.models.vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from gen3r.utils.data_utils import center_crop, compute_rays, preprocess_poses
 from gen3r.utils.common_utils import colorize_depth_map, downsample_and_save_pointcloud, save_videos_grid
+from gen3r.utils.seg_utils import part_feat_to_pca_rgb, part_feat_to_instance_mask
 from gen3r.pipeline import Gen3RPipeline
 
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
@@ -89,20 +90,19 @@ def get_poses(cam_type='', num_frames=49, scene_scale=1.0):
 
 def save_results(args, results, prompts):
     for key, value in results.items():
-        
-        if key == "rgbs" and value is not None:  
+
+        if key == "rgbs" and value is not None:
             rgb = rearrange(value, "b f h w c -> b c f h w").float().cpu()
             filename = os.path.join(args.output_dir, f"rgb.mp4")
             os.makedirs(os.path.dirname(filename), exist_ok=True)
             save_videos_grid(rgb, filename, rescale=False)
 
-        # elif key == "depth_maps":
-        #     # colorize the depth map
-        #     depth = colorize_depth_map(value[0])[None, ...]  # [F, H, W, 1] -> [B, F, H, W, 3]
-        #     depth = rearrange(depth, "b f h w c -> b c f h w").float().cpu()
-        #     filename = os.path.join(args.output_dir, f"depth.mp4")
-        #     os.makedirs(os.path.dirname(filename), exist_ok=True)
-        #     save_videos_grid(depth, filename, rescale=False)
+        elif key == "depth_maps" and value is not None:
+            depth = colorize_depth_map(value[0])[None, ...]  # [F, H, W, 1] -> [B, F, H, W, 3]
+            depth = rearrange(depth, "b f h w c -> b c f h w").float().cpu()
+            filename = os.path.join(args.output_dir, f"depth.mp4")
+            os.makedirs(os.path.dirname(filename), exist_ok=True)
+            save_videos_grid(depth, filename, rescale=False)
 
         elif key == "pcds":
             downsample_and_save_pointcloud(
@@ -110,25 +110,48 @@ def save_results(args, results, prompts):
                 value[0],
                 results['rgbs'][0],
                 voxel_size=0.005 if not args.remove_far_points else 0.003,
-                filter_outliers=True, 
+                filter_outliers=True,
                 depth_percentile=0,
                 remove_far_points=args.remove_far_points,
             )
-            
+
         elif key == 'cameras':
             filename = os.path.join(args.output_dir, f"cameras.json")
             os.makedirs(os.path.dirname(filename), exist_ok=True)
             extrinsics, Ks = value  # [B, F, 3, 4], [B, F, 3, 3]
             extrinsics = torch.cat(
-                [extrinsics, 
+                [extrinsics,
                  torch.tensor([0, 0, 0, 1], device=extrinsics.device).view(1, 1, 1, 4).repeat(extrinsics.shape[0], extrinsics.shape[1], 1, 1)], dim=2)  # [B, F, 4, 4]
-            
+
             cameras = {
                 'extrinsics': extrinsics[0].float().cpu().numpy().tolist(),
                 'intrinsics': Ks[0].float().cpu().numpy().tolist(),
             }
             with open(filename, "w") as f:
                 json.dump(cameras, f, indent=4)
+
+        elif key == "part_feat" and value is not None:
+            # Always save PCA video (fast, reliable)
+            try:
+                pca_rgb = part_feat_to_pca_rgb(value)
+                pca_video = rearrange(pca_rgb, "b s c h w -> b c s h w")
+                filename_pca = os.path.join(args.output_dir, f"part_feat_pca.mp4")
+                save_videos_grid(torch.from_numpy(pca_video), filename_pca, rescale=False)
+                print("Saved PCA reference video to part_feat_pca.mp4")
+            except Exception as e:
+                print(f"PCA video not saved: {e}")
+
+            # HDBSCAN clustering (IGGT official approach) — may be slow for many frames
+            try:
+                world_pts = results.get('pcds', None)
+                mask_rgb = part_feat_to_instance_mask(
+                    value, world_points=world_pts)
+                mask_video = rearrange(mask_rgb, "b s c h w -> b c s h w")
+                filename = os.path.join(args.output_dir, f"part_feat.mp4")
+                save_videos_grid(torch.from_numpy(mask_video), filename, rescale=False)
+                print("Saved HDBSCAN instance mask video to part_feat.mp4")
+            except Exception as e:
+                print(f"HDBSCAN clustering failed ({e}), PCA video saved as part_feat_pca.mp4")
 
     # prompts
     filename = os.path.join(args.output_dir, f"prompts.txt")
@@ -239,14 +262,22 @@ if __name__ == "__main__":
     control_images = center_crop(control_images, (560, 560))[None, ...].to(device, torch.bfloat16)  # [1, num_frames, 3, 560, 560]
     
     if args.cameras in BUILTIN_CAMERA_TRAJECTORIES:
-        # use vggt to obtain cameras intrinsics and scene scale
+        # Detect backbone: prefer IGGT, fallback to VGGT
+        if pipeline.iggt is not None:
+            backbone = pipeline.iggt
+            print("Using IGGT backbone for camera trajectory")
+        elif pipeline.vggt is not None:
+            backbone = pipeline.vggt
+            print("Using VGGT backbone for camera trajectory")
+        else:
+            raise RuntimeError("Neither IGGT nor VGGT found in pipeline")
+
         print("Using built-in camera trajectory:", args.cameras)
         with torch.no_grad():
-            aggregated_token_list, ps_idx = pipeline.vggt.aggregator(control_images)
-            aggregated_token_list = [aggregated_token_list[i] for i in pipeline.vggt.depth_head.intermediate_layer_idx]
-            pose_enc = pipeline.vggt.camera_head(aggregated_token_list)[-1]
+            aggregated_token_list, ps_idx = backbone.aggregator(control_images)
+            pose_enc = backbone.camera_head(aggregated_token_list)[-1]
             extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, control_images.shape[-2:])  # [B, F, 3, 4], [B, F, 3, 3]
-            depth_maps, _ = pipeline.vggt.depth_head(aggregated_token_list, control_images, ps_idx)  # [B, F, H, W, 1]
+            depth_maps, _ = backbone.depth_head(aggregated_token_list, control_images, ps_idx)  # [B, F, H, W, 1]
 
         Ks = intrinsic[:, :1].repeat(1, 49, 1, 1)  # [B, F, 3, 3]
         scene_scale = 0.8 * torch.median(depth_maps).item()
@@ -297,6 +328,7 @@ if __name__ == "__main__":
         "pcds": sample.pcds,  # [B, F, H, W, 3]
         'point_masks': sample.point_masks,  # [B, F, H, W]
         'cameras': sample.cameras,  # [B, F, 3, 4], [B, F, 3, 3]
+        'part_feat': (lambda pf: pf[0] if isinstance(pf, tuple) else pf)(getattr(sample, 'part_feat', None)),  # [B, F, 8, H, W] (IGGT only, PartHead returns tuple)
     }
 
     save_results(args, artifacts, [prompts])

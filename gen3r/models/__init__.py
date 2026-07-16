@@ -10,3 +10,4 @@ from .vggt.models.vggt import VGGT
 from .vggt.heads.dpt_head import DPTHead
 
 from .geometry_adapter import GeometryAdapter
+from .iggt.models.iggt import IGGT

@@ -36,9 +36,12 @@ def create_dataset_config(args):
     # Adjust the logic based on your actual data organization
     
     dataset_configs = []
+    filtered_names = []
+    filtered_weights = []
     
     # List of your dataset names
     dataset_info = {
+        'InsScene-15K': 1.0,
         'dl3dv': 1.0,
         'acid': 1.0,
         'mvimgnet': 0.25,
@@ -56,6 +59,8 @@ def create_dataset_config(args):
     
     for dataset_name in dataset_names:
         data_root = f"{args.train_data_dir}/{dataset_name}"
+        if not os.path.exists(data_root):
+            continue
         config = {
             'data_root': data_root,
             'video_column': 'train_videos_dirs.txt',
@@ -64,8 +69,10 @@ def create_dataset_config(args):
             'dataset_name': dataset_name
         }
         dataset_configs.append(config)
+        filtered_names.append(dataset_name)
+        filtered_weights.append(dataset_info[dataset_name])
 
-    return dataset_configs, dataset_names, dataset_weights
+    return dataset_configs, filtered_names, filtered_weights
 
 
 def _get_dataset_type_from_path(path: Path, dataset_names: List[str]) -> str:
@@ -80,7 +87,7 @@ def _get_dataset_type_from_path(path: Path, dataset_names: List[str]) -> str:
     """
     path_str = str(path).lower()
     for dataset_name in dataset_names:
-        if dataset_name in path_str:
+        if dataset_name.lower() in path_str:
             return dataset_name
     return 'unknown'
 
@@ -486,6 +493,12 @@ def preprocess_extracted_video_with_resize_crop(
         num_first_repeats = 0
         num_last_repeats = 0
 
+    # Ensure all frames have the same shape before stacking
+    shapes = {f.shape for f in frames}
+    if len(shapes) > 1:
+        from PIL import Image
+        target_h, target_w = frames[0].shape[:2]
+        frames = [np.array(Image.fromarray(f).resize((target_w, target_h))) if f.shape[:2] != (target_h, target_w) else f for f in frames]
     frames = torch.from_numpy(np.stack(frames, axis=0))
     frames = frames.float().permute(0, 3, 1, 2)  # [max_num_frames, 3, h, w]
 

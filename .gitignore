@@ -1,2 +1,22 @@
 temp/
 __pycache__/
+.worktrees/
+worktrees/
+checkpoints/
+input/
+results/
+IGGT_official/
+论文/
+
+# Local experiment outputs
+output/
+overfit_test_output/
+checkpoints_semgen3r/
+experiments/*/logs/
+experiments/*/metrics/
+experiments/*/artifacts/
+
+# Local-only agent metadata
+.claude/
+.git.broken-worktree-pointer
+.git.restored-worktree-pointer

@@ -12,7 +12,13 @@ import deepspeed
 import random
 import shutil
 import torch.distributed as distributed
-import open3d as o3d
+if os.environ.get("DISABLE_OPEN3D", "").lower() in ("1", "true", "yes"):
+    o3d = None
+else:
+    try:
+        import open3d as o3d
+    except OSError:
+        o3d = None
 import lightning as pl
 import math
 import numpy as np
@@ -34,6 +40,10 @@ from gen3r.utils.loss_utils import compute_camera_loss, compute_depth_loss, comp
 from gen3r.utils.data_utils import load_extracted_videos, preprocess_extracted_video_with_resize_crop
 from gen3r.utils.eval_utils import compute_chamfer_metrics
 from gen3r.utils.common_utils import save_videos_grid, colorize_depth_map
+
+# Allow non-tensor types in checkpoint (PyTorch 2.6+ weights_only=True default)
+import pathlib as _pathlib
+torch.serialization.add_safe_globals([argparse.Namespace, _pathlib.PosixPath])
 
 
 class VideoDataset(Dataset):
@@ -130,7 +140,13 @@ class GeometryAdapterTrainer(pl.LightningModule):
 
         self.val_step_logs = {}
 
-    
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        # Frozen components (aggregator, depth_head, point_head, camera_head, wan_vae)
+        # are loaded from source checkpoints in __init__, so only trainable
+        # GeometryAdapter weights need to be restored from the Lightning checkpoint.
+        return super().load_state_dict(state_dict, strict=False, assign=assign)
+
+
     def _create_optimizer_scheduler(self, params):
         if self.args.use_deepspeed:
             optimizer = FusedAdam(
@@ -188,8 +204,8 @@ class GeometryAdapterTrainer(pl.LightningModule):
             batch_size=self.args.train_batch_size,
             num_workers=self.args.dataloader_num_workers,
             pin_memory=True,
-            persistent_workers=True,  # Keep workers alive between epochs
-            prefetch_factor=2,  # Number of batches loaded in advance by each worker,
+            persistent_workers=False,  # Keep disabled (causes preload of entire dataset)
+            prefetch_factor=2,  # Load 2 batches in advance per worker
         )
         return train_dataloader
     
@@ -531,8 +547,8 @@ class GeometryAdapterTrainer(pl.LightningModule):
 
         loss = check_and_fix_inf_nan(loss, loss_name="loss", hard_max=None)
 
-        # Record log
-        self.val_step_logs = {
+        # Record log — accumulate across validation batches
+        step_log = {
             'val/loss': loss.item(),
             'val/image_token_loss': image_token_loss.item(),
             'val/camera_token_loss': camera_token_loss.item(),
@@ -547,14 +563,12 @@ class GeometryAdapterTrainer(pl.LightningModule):
             'val/mean_std_wan': wan_mean_std.item(),
             'val/std_wan': wan_std.item(),
         }
-        self.val_step_logs['val/mean'] = mean.item()
-        self.val_step_logs['val/mean_std'] = mean_std.item()
-        self.val_step_logs['val/std'] = std.item()
+        step_log['val/mean'] = mean.item()
+        step_log['val/mean_std'] = mean_std.item()
+        step_log['val/std'] = std.item()
         if self.align_kl_loss_weight > 0:
-            # self.val_step_logs['val/mean_loss'] = mean_weight * mean_loss.item()
-            # self.val_step_logs['val/std_loss'] = std_weight * std_loss.item()
-            self.val_step_logs['val/align_kl_loss'] = self.align_kl_loss_weight * align_loss.item()
-        
+            step_log['val/align_kl_loss'] = self.align_kl_loss_weight * align_loss.item()
+
         # Visulizations
         reconstructed_image_tokens = rearrange(reconstructed_image_tokens, 'b c f h w -> b f h w c')  # [B, F, 40, 40, 8192]
         reconstructed_cam_tokens = rearrange(reconstructed_cam_tokens, 'b c f h w -> b f h w c')  # [B, F, 40, 40, 2048]
@@ -580,14 +594,18 @@ class GeometryAdapterTrainer(pl.LightningModule):
         point_map_by_unprojection_accuracy, point_map_by_unprojection_completeness, point_map_by_unprojection_chamfer_distance, point_map_by_unprojection_relative_percent, _ = \
             compute_chamfer_metrics(reconstructed_point_map_by_unprojection, gt_point_map_by_unprojection)
 
-        self.val_step_logs['val/point_map_accuracy'] = point_map_accuracy.item()
-        self.val_step_logs['val/point_map_completeness'] = point_map_completeness.item()
-        self.val_step_logs['val/point_map_chamfer_distance'] = point_map_chamfer_distance.item()
-        self.val_step_logs['val/point_map_relative_percent'] = point_map_relative_percent.item()
-        self.val_step_logs['val/point_map_by_unprojection_accuracy'] = point_map_by_unprojection_accuracy.item()
-        self.val_step_logs['val/point_map_by_unprojection_completeness'] = point_map_by_unprojection_completeness.item()
-        self.val_step_logs['val/point_map_by_unprojection_chamfer_distance'] = point_map_by_unprojection_chamfer_distance.item()
-        self.val_step_logs['val/point_map_by_unprojection_relative_percent'] = point_map_by_unprojection_relative_percent.item()
+        step_log['val/point_map_accuracy'] = point_map_accuracy.item()
+        step_log['val/point_map_completeness'] = point_map_completeness.item()
+        step_log['val/point_map_chamfer_distance'] = point_map_chamfer_distance.item()
+        step_log['val/point_map_relative_percent'] = point_map_relative_percent.item()
+        step_log['val/point_map_by_unprojection_accuracy'] = point_map_by_unprojection_accuracy.item()
+        step_log['val/point_map_by_unprojection_completeness'] = point_map_by_unprojection_completeness.item()
+        step_log['val/point_map_by_unprojection_chamfer_distance'] = point_map_by_unprojection_chamfer_distance.item()
+        step_log['val/point_map_by_unprojection_relative_percent'] = point_map_by_unprojection_relative_percent.item()
+
+        if not hasattr(self, '_val_step_logs_list'):
+            self._val_step_logs_list = []
+        self._val_step_logs_list.append(step_log)
 
         return loss
     
@@ -595,23 +613,33 @@ class GeometryAdapterTrainer(pl.LightningModule):
     # log metrics and save the model in the diffusers style
     def on_validation_epoch_end(self):
 
+        if not hasattr(self, '_val_step_logs_list') or len(self._val_step_logs_list) == 0:
+            return
+
+        # Aggregate across validation batches: list of dicts -> dict of lists
+        aggregated_logs = {}
+        for key in self._val_step_logs_list[0]:
+            aggregated_logs[key] = [s[key] for s in self._val_step_logs_list]
+
         if torch.distributed.is_initialized():
             gathered = [None] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(gathered, self.val_step_logs)
+            torch.distributed.all_gather_object(gathered, aggregated_logs)
             torch.distributed.barrier()
             if not self.trainer.is_global_zero:
-                # Clear the outputs for next epoch
-                self.val_step_logs = {}
+                self._val_step_logs_list = []
                 return
             # merge in rank 0
-            self.val_step_logs = {k: [sublist[k] for sublist in gathered] for k in self.val_step_logs}
+            merged = {}
+            for key in aggregated_logs:
+                merged[key] = []
+                for sublist in gathered:
+                    merged[key].extend(sublist[key])
+            aggregated_logs = merged
 
-        for key in self.val_step_logs:
-            # average the metrics
-            self.val_step_logs[key] = sum(self.val_step_logs[key]) / len(self.val_step_logs[key])
-            # log the metrics
-            self.logger.log_metrics({key: self.val_step_logs[key]}, step=self.global_step)
-        self.val_step_logs = {}
+        for key in aggregated_logs:
+            avg = sum(aggregated_logs[key]) / len(aggregated_logs[key])
+            self.logger.log_metrics({key: avg}, step=self.global_step)
+        self._val_step_logs_list = []
 
 
     def visualize_features(self, batch_idx, frames, features, prefix='recon'):
@@ -717,31 +745,33 @@ class GeometryAdapterTrainer(pl.LightningModule):
             )
 
         # save the point map
-        save_path = os.path.join(
-            self.logger.save_dir, f'validations/step_{self.global_step}/point_map/{prefix}', f"rank_{self.trainer.global_rank}_{prefix}_point_map_{batch_idx}.ply")
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        if o3d is not None:
+            save_path = os.path.join(
+                self.logger.save_dir, f'validations/step_{self.global_step}/point_map/{prefix}', f"rank_{self.trainer.global_rank}_{prefix}_point_map_{batch_idx}.ply")
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
-        # downsample the point map using open3d
-        point_map_flat = point_map.view(-1, 3).contiguous().float()
-        color = torch.clip(rearrange(frames, 'b f c h w -> (b f h w) c').float(), 0.0, 1.0)
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(point_map_flat.cpu().numpy())
-        pcd.colors = o3d.utility.Vector3dVector(color.cpu().numpy())
-        pcd_downsampled = pcd.voxel_down_sample_and_trace(voxel_size=0.004, min_bound=pcd.get_min_bound(), max_bound=pcd.get_max_bound())[0]
-        o3d.io.write_point_cloud(save_path, pcd_downsampled)
+            # downsample the point map using open3d
+            point_map_flat = point_map.view(-1, 3).contiguous().float()
+            color = torch.clip(rearrange(frames, 'b f c h w -> (b f h w) c').float(), 0.0, 1.0)
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(point_map_flat.cpu().numpy())
+            pcd.colors = o3d.utility.Vector3dVector(color.cpu().numpy())
+            pcd_downsampled = pcd.voxel_down_sample_and_trace(voxel_size=0.004, min_bound=pcd.get_min_bound(), max_bound=pcd.get_max_bound())[0]
+            o3d.io.write_point_cloud(save_path, pcd_downsampled)
 
         # save the point map by unprojection
-        save_path = os.path.join(
-            self.logger.save_dir, f'validations/step_{self.global_step}/point_map_by_unprojection/{prefix}', f"rank_{self.trainer.global_rank}_{prefix}_point_map_unprojection_{batch_idx}.ply")
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        if o3d is not None:
+            save_path = os.path.join(
+                self.logger.save_dir, f'validations/step_{self.global_step}/point_map_by_unprojection/{prefix}', f"rank_{self.trainer.global_rank}_{prefix}_point_map_unprojection_{batch_idx}.ply")
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
-        # downsample the point map using open3d
-        point_map_by_unprojection_flat = point_map_by_unprojection.view(-1, 3).contiguous().float()
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(point_map_by_unprojection_flat.cpu().numpy())
-        pcd.colors = o3d.utility.Vector3dVector(color.cpu().numpy())
-        pcd_downsampled = pcd.voxel_down_sample_and_trace(voxel_size=0.004, min_bound=pcd.get_min_bound(), max_bound=pcd.get_max_bound())[0]
-        o3d.io.write_point_cloud(save_path, pcd_downsampled)
+            # downsample the point map using open3d
+            point_map_by_unprojection_flat = point_map_by_unprojection.view(-1, 3).contiguous().float()
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(point_map_by_unprojection_flat.cpu().numpy())
+            pcd.colors = o3d.utility.Vector3dVector(color.cpu().numpy())
+            pcd_downsampled = pcd.voxel_down_sample_and_trace(voxel_size=0.004, min_bound=pcd.get_min_bound(), max_bound=pcd.get_max_bound())[0]
+            o3d.io.write_point_cloud(save_path, pcd_downsampled)
 
         return point_map, point_map_by_unprojection  # [B, F, H, W, 3]
 
@@ -754,6 +784,12 @@ def set_seed(seed):
 
 
 def train(args):
+    # CUDA optimizations for Ampere+ (RTX PRO 6000 = Blackwell)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision('high')
+
     # Set random seed
     set_seed(args.seed)
     
@@ -810,8 +846,8 @@ def train(args):
         ],
         logger=logger,
         log_every_n_steps=1,
-        val_check_interval=0.2,  # Validate every 0.2 epochs
-        num_sanity_val_steps=1,
+        val_check_interval=0.25,  # Validate 4 times per epoch (~every 2.8 hrs with 76K scenes)
+        num_sanity_val_steps=0,  # Skip sanity check (too slow with 75K dataset)
         sync_batchnorm=True,  # Add this to ensure batch norm stats are synchronized
         gradient_clip_val=0.5,  # Add gradient clipping to prevent exploding gradients
     )

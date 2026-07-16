@@ -6,7 +6,13 @@ import matplotlib.pyplot as plt
 import torch
 import torchvision
 import cv2
-import open3d as o3d
+if os.environ.get("DISABLE_OPEN3D", "").lower() in ("1", "true", "yes"):
+    o3d = None
+else:
+    try:
+        import open3d as o3d
+    except OSError:
+        o3d = None
 from einops import rearrange
 from PIL import Image
 
@@ -131,7 +137,66 @@ def convert_to_token_list(latents: torch.Tensor, patch_size: int) -> torch.Tenso
     return aggregated_token_list, frames
 
 
+def convert_to_full_token_list(
+    latents: torch.Tensor,
+    patch_size: int,
+    intermediate_layer_idx: list = None,
+) -> tuple:
+    """
+    Convert 4-layer GeoAdapter latents back to a 24-element aggregated_token_list.
+
+    The GeoAdapter compresses 4 selected layers + 1 camera token = 5 × 2048 = 10240 dims.
+    IGGT/PartHead heads expect a 24-layer list and index into layers [4, 11, 17, 23].
+    Non-selected layers are zero-filled placeholders.
+
+    Args:
+        latents: [B, T, H, W, 10240] from GeoAdapter.decode()
+        patch_size: VGGT/IGGT patch size (14)
+        intermediate_layer_idx: which 4 layers the GeoAdapter stores. Default [4, 11, 17, 23].
+
+    Returns:
+        aggregated_token_list: 24-element list, each [B, T, 5+H*W, 2048]
+        frames: zero-filled frame placeholder [B, T, 3, H*14, W*14]
+    """
+    if intermediate_layer_idx is None:
+        intermediate_layer_idx = [4, 11, 17, 23]
+
+    B, T, H, W, D = latents.shape
+    layer_dim = D // 5  # 10240 / 5 = 2048
+
+    frames = torch.zeros(
+        (B, T, 3, H * patch_size, W * patch_size),
+        device=latents.device, dtype=latents.dtype,
+    )
+    cam_register_tokens = (
+        latents[..., -layer_dim:]
+        .mean(dim=(2, 3))
+        .unsqueeze(2)
+        .repeat(1, 1, 5, 1)
+    )  # [B, T, 5, 2048]
+
+    num_patches = H * W
+    aggregated_token_list = []
+    for i in range(24):
+        if i in intermediate_layer_idx:
+            idx = intermediate_layer_idx.index(i)
+            tokens = torch.cat([
+                cam_register_tokens,
+                latents[..., idx * layer_dim : (idx + 1) * layer_dim].reshape(B, T, num_patches, layer_dim),
+            ], dim=2)
+        else:
+            tokens = torch.zeros(
+                B, T, 5 + num_patches, layer_dim,
+                device=latents.device, dtype=latents.dtype,
+            )
+        aggregated_token_list.append(tokens)
+
+    return aggregated_token_list, frames
+
+
 def downsample_and_save_pointcloud(filename, point_maps, rgbs, voxel_size=0.005, filter_outliers=True, depth_percentile=0, remove_far_points=False):
+    if o3d is None:
+        return  # open3d unavailable or disabled
     # downsample the point map using open3d
     points = point_maps.reshape(-1, 3).contiguous().float()
     colors = torch.clip(rgbs.reshape(-1, 3).float(), 0.0, 1.0)

@@ -19,16 +19,17 @@ from diffusers.utils.torch_utils import randn_tensor
 from einops import rearrange
 
 from ..models import (
-    AutoTokenizer, 
+    AutoTokenizer,
     CLIPModel,
-    WanT5EncoderModel, 
+    WanT5EncoderModel,
     WanTransformer3DModel,
     VGGT,
+    IGGT,
 )
 from ..models import GeometryAdapter, AutoencoderKLWan
 from ..utils.fm_solvers import FlowDPMSolverMultistepScheduler, get_sampling_sigmas
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
-from ..utils.common_utils import convert_to_token_list
+from ..utils.common_utils import convert_to_token_list, convert_to_full_token_list
 from ..models.vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from ..models.vggt.utils.geometry import unproject_depth_map_to_point_map
 
@@ -158,6 +159,7 @@ class Gen3RPipelineOutput(BaseOutput):
     pcds: torch.Tensor = None
     point_masks: torch.Tensor = None
     cameras: list[torch.Tensor] = None
+    part_feat: torch.Tensor = None
 
 
 class Gen3RPipeline(DiffusionPipeline):
@@ -186,54 +188,64 @@ class Gen3RPipeline(DiffusionPipeline):
         geo_adapter: GeometryAdapter,
         wan_vae: AutoencoderKLWan,
         vggt: VGGT = None,
+        iggt: IGGT = None,
     ):
         super().__init__()
 
         self.register_modules(
-            tokenizer=tokenizer, 
-            text_encoder=text_encoder, 
-            transformer=transformer, 
-            clip_image_encoder=clip_image_encoder, 
+            tokenizer=tokenizer,
+            text_encoder=text_encoder,
+            transformer=transformer,
+            clip_image_encoder=clip_image_encoder,
             scheduler=scheduler,
             geo_adapter=geo_adapter,
             wan_vae=wan_vae,
             vggt=vggt,
+            iggt=iggt,
         )
 
         if vggt is not None:
             self.aggregator_scale_factor_spatial = vggt.aggregator.patch_size
+        elif iggt is not None:
+            self.aggregator_scale_factor_spatial = iggt.aggregator.patch_size
         else:
             self.aggregator_scale_factor_spatial = 14  # hardcoded
         self.image_processor = VaeImageProcessor(vae_scale_factor=self.aggregator_scale_factor_spatial)
 
 
     def save_pretrained(self, save_directory, *args, **kwargs):
-        """Save pipeline as usual, then persist `vggt` into a subfolder if available."""
+        """Save pipeline as usual, then persist `vggt`/`iggt` into subfolders if available."""
         vggt_ref = self.vggt
-        self._optional_components += ["vggt"]
+        iggt_ref = self.iggt
+        self._optional_components += ["vggt", "iggt"]
         setattr(self, "vggt", None)
+        setattr(self, "iggt", None)
 
-        super().save_pretrained(save_directory, *args, **kwargs)  # will skip vggt
+        super().save_pretrained(save_directory, *args, **kwargs)
         try:
-            if hasattr(self, "vggt") and vggt_ref is not None:
-                vggt_dir = os.path.join(save_directory, "vggt")
-                # Prefer model's own save if provided (ModelHubMixin)
-                if hasattr(vggt_ref, "save_pretrained") and callable(vggt_ref.save_pretrained):
-                    vggt_ref.save_pretrained(vggt_dir)
+            if vggt_ref is not None and hasattr(vggt_ref, "save_pretrained") and callable(vggt_ref.save_pretrained):
+                vggt_ref.save_pretrained(os.path.join(save_directory, "vggt"))
+            if iggt_ref is not None and hasattr(iggt_ref, "save_pretrained") and callable(iggt_ref.save_pretrained):
+                iggt_ref.save_pretrained(os.path.join(save_directory, "iggt"))
         except Exception as e:
-            logger.warning(f"Failed to save VGGT: {e}")
+            logger.warning(f"Failed to save VGGT/IGGT: {e}")
         finally:
             setattr(self, "vggt", vggt_ref)
+            setattr(self, "iggt", iggt_ref)
             self._optional_components.remove("vggt")
+            self._optional_components.remove("iggt")
 
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
-        """Load pipeline, then try to attach `vggt` from subfolder unless explicitly provided."""
+        """Load pipeline, then try to attach `vggt`/`iggt` from subfolder unless explicitly provided."""
         provided_vggt = kwargs.pop("vggt", None)
-        cls._optional_components += ["vggt"]
-    
+        provided_iggt = kwargs.pop("iggt", None)
+        cls._optional_components += ["vggt", "iggt"]
+
         pipeline = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+
+        # Load VGGT
         if getattr(pipeline, "vggt", None) is None:
             if provided_vggt is not None:
                 pipeline.vggt = provided_vggt
@@ -248,6 +260,23 @@ class Gen3RPipeline(DiffusionPipeline):
                         pipeline.image_processor = VaeImageProcessor(vae_scale_factor=pipeline.aggregator_scale_factor_spatial)
                 except Exception as e:
                     logger.warning(f"VGGT not loaded from pipeline dir: {e}")
+
+        # Load IGGT
+        if getattr(pipeline, "iggt", None) is None:
+            if provided_iggt is not None:
+                pipeline.iggt = provided_iggt
+            else:
+                try:
+                    iggt_dir = os.path.join(pretrained_model_name_or_path, "iggt")
+                    if os.path.isdir(iggt_dir):
+                        pipeline.iggt = IGGT.from_pretrained(iggt_dir).to(pipeline.device, pipeline.dtype)
+                        pipeline.register_modules(iggt=pipeline.iggt)
+                        pipeline.components["iggt"] = pipeline.iggt
+                        if getattr(pipeline, "vggt", None) is None:
+                            pipeline.aggregator_scale_factor_spatial = pipeline.iggt.aggregator.patch_size
+                            pipeline.image_processor = VaeImageProcessor(vae_scale_factor=pipeline.aggregator_scale_factor_spatial)
+                except Exception as e:
+                    logger.warning(f"IGGT not loaded from pipeline dir: {e}")
 
         return pipeline
 
@@ -438,22 +467,34 @@ class Gen3RPipeline(DiffusionPipeline):
     def decode_latents(self, latents: torch.Tensor, min_max_depth_mask=False) -> torch.Tensor:
         wan_latents, geo_latents = latents.chunk(2, dim=-1)  # [B, 16, f, 70, 70]
         vggt_tokens = self.geo_adapter.decode(geo_latents).sample  # [B, 10240, F, 40, 40]
-        aggregated_token_list, frames = convert_to_token_list(
-            rearrange(vggt_tokens, 'b c f h w -> b f h w c'), 
-            self.vggt.aggregator.patch_size
-        )
-        pose_enc = self.vggt.camera_head(aggregated_token_list)[-1]
+        vggt_tokens_rearr = rearrange(vggt_tokens, 'b c f h w -> b f h w c')
+
+        use_iggt = self.iggt is not None
+        patch_size = (self.iggt if use_iggt else self.vggt).aggregator.patch_size
+
+        if use_iggt:
+            aggregated_token_list, frames = convert_to_full_token_list(vggt_tokens_rearr, patch_size)
+        else:
+            aggregated_token_list, frames = convert_to_token_list(vggt_tokens_rearr, patch_size)
+
+        backbone = self.iggt if use_iggt else self.vggt
+        pose_enc = backbone.camera_head(aggregated_token_list)[-1]
         extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, frames.shape[-2:])  # [B, F, 3, 4], [B, F, 3, 3]
-        point_maps, _ = self.vggt.point_head(aggregated_token_list, frames, 5)  # [B, F, H, W, 3]
-        depth_maps, _ = self.vggt.depth_head(aggregated_token_list, frames, 5)  # [B, F, H, W, 1]
+        point_out = backbone.point_head(aggregated_token_list, frames, 5)
+        if use_iggt:
+            point_maps, _, point_feat = point_out  # IGGT returns (preds, conf, (out2,out3,out4))
+        else:
+            point_maps, _ = point_out  # VGGT returns (preds, conf)
+            point_feat = None
+        depth_maps, _ = backbone.depth_head(aggregated_token_list, frames, 5)  # [B, F, H, W, 1]
         point_map_by_unprojection, point_masks = unproject_depth_map_to_point_map(
             depth_maps.squeeze(0), extrinsic.squeeze(0), intrinsic.squeeze(0), return_point_masks=True, min_max_depth_mask=min_max_depth_mask)  # [F, H, W, 3], [F, H, W]
         point_map_by_unprojection = torch.from_numpy(point_map_by_unprojection).unsqueeze(0)  # [B, F, H, W, 3]
         point_masks = torch.from_numpy(point_masks).unsqueeze(0)  # [B, F, H, W]
-        
+
         rgbs = self.wan_vae.decode(wan_latents).sample  # [B, 3, F, H, W]
         rgbs = rearrange((rgbs / 2 + 0.5).clamp(0, 1), 'b c f h w -> b f h w c')  # [B, F, H, W, 3]
-        
+
         results = {
             "point_maps": point_maps,
             "depth_maps": depth_maps,
@@ -462,6 +503,15 @@ class Gen3RPipeline(DiffusionPipeline):
             "point_masks": point_masks,
             'cameras': [extrinsic, intrinsic],
         }
+
+        if use_iggt:
+            output, _ = self.iggt.part_adaptor(aggregated_token_list, images=frames, patch_start_idx=5)
+            part_feat = self.iggt.part_head(
+                list(output.values()), point_feature=point_feat,
+                images=frames, patch_start_idx=5,
+            )
+            results["part_feat"] = part_feat
+
         return results
 
     # Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.StableDiffusionPipeline.prepare_extra_step_kwargs
@@ -813,14 +863,16 @@ class Gen3RPipeline(DiffusionPipeline):
                 return (latents,)
             else:
                 return (
-                    results['point_maps'], results['depth_maps'], results['rgbs'], 
-                    results['pcds'], results['point_masks'], results['cameras']
+                    results['point_maps'], results['depth_maps'], results['rgbs'],
+                    results['pcds'], results['point_masks'], results['cameras'],
+                    results.get('part_feat', None),
                 )
 
         if output_type == "latent":
             return Gen3RPipelineOutput(latents=latents)
         else:
             return Gen3RPipelineOutput(
-                point_maps=results['point_maps'], depth_maps=results['depth_maps'], rgbs=results['rgbs'], 
-                pcds=results['pcds'], point_masks=results['point_masks'], cameras=results['cameras']
+                point_maps=results['point_maps'], depth_maps=results['depth_maps'], rgbs=results['rgbs'],
+                pcds=results['pcds'], point_masks=results['point_masks'], cameras=results['cameras'],
+                part_feat=results.get('part_feat', None),
             )
